@@ -56,21 +56,45 @@ Also install the dependencies required by your target repository, evaluation scr
 
 ```bash
 export OPENAI_API_KEY="..."
+export ANTHROPIC_API_KEY="..."
+export OPENROUTER_API_KEY="..."
 # Optional, but recommended for higher-throughput literature search:
 export SEMANTIC_SCHOLAR_API_KEY="..."
 ```
 
-TusoAI supports `provider="openai"` and `provider="claude"`. Claude uses current
+TusoAI supports `provider="openai"`, `provider="claude"`, and
+`provider="openrouter"`. Claude uses current
 provider-specific defaults out of the box: Haiku 4.5 for PDF processing, Fable 5
 for construction, and Sonnet 5 for optimization. The four latest supported
 Claude aliases are:
 
 | Model | API model ID | Input / output price per million tokens |
 | --- | --- | --- |
-| Claude Fable 5 | `claude-fable-5` | $5 / $25 |
+| Claude Fable 5 | `claude-fable-5` | $10 / $50 |
 | Claude Opus 5 | `claude-opus-5` | $5 / $25 |
-| Claude Sonnet 5 | `claude-sonnet-5` | $3 / $15 |
-| Claude Haiku 4.5 | `claude-haiku-4-5` | $1 / $5 |
+| Claude Sonnet 5 | `claude-sonnet-5` | $2 / $10 |
+| Claude Haiku 4.5 | `claude-haiku-4-5-20251001` | $1 / $5 |
+
+Prices were verified on August 18, 2026. Anthropic cache reads and 5-minute and
+1-hour cache writes are accounted separately from uncached input. Claude 5 uses
+adaptive thinking and model-specific `output_config.effort`; Haiku 4.5 retains
+manual thinking budgets. Set a stage's `cache_ttl` to `"5m"` or `"1h"` to use
+provider prompt caching. Provider usage remains the billing source of truth.
+
+OpenRouter uses its Chat Completions endpoint and reports the exact charge in
+`usage.cost`:
+
+| Alias | Model slug | Context | Input / cache read / output per million tokens | Efforts |
+| --- | --- | ---: | --- | --- |
+| GLM 5.2 | `z-ai/glm-5.2` | 1,048,576 | $0.49 / $0.091 / $1.54 | `high`, `xhigh` |
+| Kimi K3 | `moonshotai/kimi-k3` | 1,048,576 | $3 / $0.30 / $15 | `low`, `high`, `max` |
+
+OpenRouter defaults all stages to GLM 5.2 at `high` effort. It uses stable
+per-instance, per-stage session IDs for provider caching. Optional routing
+preferences go in `provider_preferences`; an optional `HTTP-Referer` can be
+provided through `openrouter_kwargs.default_headers`. Provider batching is not
+yet mapped onto OpenRouter's routes and therefore falls back to synchronous
+optimizer requests.
 
 OpenAI's latest named GPT models are supported by their API aliases. Terra is
 the default construction model and Luna is the default optimization model:
@@ -100,6 +124,19 @@ When overriding `model_settings`, provide all three stages—`pdf`,
 `construction`, and `optimization`—each with a `model` and optional `thinking`,
 `thinking_tokens`, and `reasoning_mode`. Model IDs with dated suffixes are also
 accepted, for example `claude-haiku-4-5-20251001`.
+
+```python
+ai = Tusoai.from_api_key(
+    api_key=os.environ["OPENROUTER_API_KEY"],
+    provider="openrouter",
+    model_settings={
+        "pdf": {"model": "z-ai/glm-5.2", "reasoning_mode": "high", "max_tokens": 16_384},
+        "construction": {"model": "moonshotai/kimi-k3", "reasoning_mode": "high", "max_tokens": 32_768},
+        "optimization": {"model": "z-ai/glm-5.2", "reasoning_mode": "xhigh", "max_tokens": 32_768},
+    },
+    openrouter_kwargs={"default_headers": {"X-OpenRouter-Title": "TusoAI"}},
+)
+```
 
 ### 3. Prepare the evaluator
 
