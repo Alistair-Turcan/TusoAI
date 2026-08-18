@@ -1,12 +1,27 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Optional, Tuple
 import json
 import tempfile
 import time
+import uuid
 
-Provider = Literal["openai", "claude"]
+Provider = Literal["openai", "claude", "openrouter"]
+
+
+class CostAccountingError(RuntimeError):
+    """Raised when a provider response cannot be billed safely."""
+
+
+@dataclass(frozen=True)
+class ModelRates:
+    input: float
+    output: float
+    cache_read: float = 0.0
+    cache_write_5m: float = 0.0
+    cache_write_1h: float = 0.0
 
 # Stable aliases for OpenAI's named GPT releases.  Keeping the API IDs in one
 # place avoids callers having to repeat them in each stage's model settings.
@@ -22,7 +37,20 @@ CLAUDE_MODELS: Dict[str, str] = {
     "fable_5": "claude-fable-5",
     "opus_5": "claude-opus-5",
     "sonnet_5": "claude-sonnet-5",
-    "haiku_4_5": "claude-haiku-4-5",
+    "haiku_4_5": "claude-haiku-4-5-20251001",
+}
+
+OPENROUTER_MODELS: Dict[str, str] = {
+    "glm_5_2": "z-ai/glm-5.2",
+    "kimi_k3": "moonshotai/kimi-k3",
+}
+
+REASONING_EFFORTS = {
+    "claude-fable-5": {"low", "medium", "high", "xhigh", "max"},
+    "claude-opus-5": {"low", "medium", "high", "xhigh", "max"},
+    "claude-sonnet-5": {"low", "medium", "high", "xhigh", "max"},
+    "z-ai/glm-5.2": {"high", "xhigh"},
+    "moonshotai/kimi-k3": {"low", "high", "max"},
 }
 
 DEFAULT_MODEL_SETTINGS: Dict[Provider, Dict[str, Dict[str, Any]]] = {
@@ -32,9 +60,13 @@ DEFAULT_MODEL_SETTINGS: Dict[Provider, Dict[str, Dict[str, Any]]] = {
         "optimization": {"model": OPENAI_MODELS["luna"]},
     },
     "claude": {
-        "pdf": {"model": CLAUDE_MODELS["haiku_4_5"]},
-        "construction": {"model": CLAUDE_MODELS["fable_5"]},
-        "optimization": {"model": CLAUDE_MODELS["sonnet_5"]},
+        "pdf": {"model": CLAUDE_MODELS["haiku_4_5"], "cache_ttl": "5m"},
+        "construction": {"model": CLAUDE_MODELS["fable_5"], "thinking": True, "cache_ttl": "5m"},
+        "optimization": {"model": CLAUDE_MODELS["sonnet_5"], "thinking": True, "cache_ttl": "5m"},
+    },
+    "openrouter": {
+        stage: {"model": OPENROUTER_MODELS["glm_5_2"], "reasoning_mode": "high"}
+        for stage in ("pdf", "construction", "optimization")
     },
 }
 
@@ -46,6 +78,9 @@ GENERAL_THINKING: bool = False
 GENERAL_THINKING_TOKENS: int = 0
 GENERAL_REASONING_MODE: Optional[str] = None
 GENERAL_MAX_TOKENS: Optional[int] = None
+GENERAL_CACHE_TTL: Optional[str] = None
+GENERAL_PROVIDER_PREFERENCES: Optional[Dict[str, Any]] = None
+GENERAL_SESSION_ID: Optional[str] = None
 
 
 def configure_default_client(
@@ -58,17 +93,24 @@ def configure_default_client(
     thinking_tokens: int = 0,
     reasoning_mode: Optional[str] = None,
     max_tokens: Optional[int] = None,
+    cache_ttl: Optional[str] = None,
+    provider_preferences: Optional[Dict[str, Any]] = None,
+    session_id: Optional[str] = None,
 ) -> None:
     global GENERAL_CLIENT, GENERAL_PROVIDER, GENERAL_MODEL, GENERAL_TEMP, GENERAL_THINKING
     global GENERAL_THINKING_TOKENS, GENERAL_REASONING_MODE, GENERAL_MAX_TOKENS
+    global GENERAL_CACHE_TTL, GENERAL_PROVIDER_PREFERENCES, GENERAL_SESSION_ID
     GENERAL_CLIENT = client
     GENERAL_PROVIDER = provider
     GENERAL_MODEL = model
     GENERAL_TEMP = temperature
     GENERAL_THINKING_TOKENS = int(thinking_tokens or 0)
-    GENERAL_THINKING = bool(thinking and GENERAL_THINKING_TOKENS > 0)
+    GENERAL_THINKING = bool(thinking)
     GENERAL_REASONING_MODE = reasoning_mode
     GENERAL_MAX_TOKENS = max_tokens
+    GENERAL_CACHE_TTL = cache_ttl
+    GENERAL_PROVIDER_PREFERENCES = provider_preferences
+    GENERAL_SESSION_ID = session_id
 
 
 class Tusoai:
@@ -92,26 +134,35 @@ class Tusoai:
         if missing:
             raise ValueError(f"Missing model_settings entries: {missing}")
 
-        allowed_reasoning = {None, "minimal", "low", "medium", "high", "xhigh"}
-
         def _norm(stage: str) -> Dict[str, Any]:
             cfg = dict(model_settings.get(stage) or {})
             model = str(cfg.get("model") or "").strip()
             if not model:
                 raise ValueError(f"model_settings['{stage}'].model must be provided")
             thinking_tokens = int(cfg.get("thinking_tokens", 0) or 0)
-            thinking = bool(cfg.get("thinking", False) and thinking_tokens > 0)
+            thinking = bool(cfg.get("thinking", False))
             reasoning_mode = cfg.get("reasoning_mode")
-            if reasoning_mode not in allowed_reasoning:
+            allowed = REASONING_EFFORTS.get(model)
+            if reasoning_mode is not None and allowed is not None and reasoning_mode not in allowed:
                 raise ValueError(
-                    f"Invalid reasoning_mode for '{stage}': {reasoning_mode}. "
-                    f"Use one of {sorted(x for x in allowed_reasoning if x is not None)} or None."
+                    f"Invalid reasoning_mode '{reasoning_mode}' for model '{model}'; "
+                    f"use one of {sorted(allowed)}."
                 )
+            if model == "claude-fable-5" and not thinking:
+                raise ValueError("Claude Fable 5 cannot disable thinking")
+            if model == "claude-opus-5" and not thinking and reasoning_mode in {"xhigh", "max"}:
+                raise ValueError("Claude Opus 5 cannot disable thinking at xhigh or max effort")
+            cache_ttl = cfg.get("cache_ttl")
+            if cache_ttl not in {None, "5m", "1h"}:
+                raise ValueError("cache_ttl must be '5m', '1h', or None")
             return {
                 "model": model,
                 "thinking": thinking,
                 "thinking_tokens": thinking_tokens,
                 "reasoning_mode": reasoning_mode,
+                "max_tokens": cfg.get("max_tokens"),
+                "cache_ttl": cache_ttl,
+                "provider_preferences": cfg.get("provider_preferences"),
             }
 
         pdf_cfg = _norm("pdf")
@@ -124,6 +175,8 @@ class Tusoai:
                 return m.startswith("gpt") or m.startswith("o")
             if provider == "claude":
                 return m.startswith("claude")
+            if provider == "openrouter":
+                return model_name in OPENROUTER_MODELS.values() or "/" in model_name
             return False
 
         for stage, cfg in (
@@ -138,6 +191,7 @@ class Tusoai:
 
         self.client = client
         self.provider = provider
+        self.instance_id = uuid.uuid4().hex
         self.model = optimization_cfg["model"]
         self.pdf_model = pdf_cfg["model"]
         self.construction_model = construction_cfg["model"]
@@ -155,6 +209,10 @@ class Tusoai:
         self.pdf_thinking_tokens = int(pdf_cfg["thinking_tokens"])
         self.pdf_thinking = bool(pdf_cfg["thinking"])
         self.pdf_reasoning_mode = pdf_cfg["reasoning_mode"]
+        self.pdf_max_tokens = pdf_cfg["max_tokens"] or max_tokens
+        self.pdf_cache_ttl = pdf_cfg["cache_ttl"]
+        self.pdf_provider_preferences = pdf_cfg["provider_preferences"]
+        self.pdf_session_id = f"tusoai:{self.instance_id}:pdf"[:256]
 
         self.construction_thinking_tokens = int(construction_cfg["thinking_tokens"])
         self.construction_thinking = bool(construction_cfg["thinking"])
@@ -164,7 +222,7 @@ class Tusoai:
         self.optimization_thinking = bool(optimization_cfg["thinking"])
         self.optimization_reasoning_mode = optimization_cfg["reasoning_mode"]
         self.max_tokens = max_tokens
-        self._prev: Optional[Tuple[Any, Provider, str, float, bool, int, Optional[str], Optional[int]]] = None
+        self._prev: Optional[Tuple[Any, ...]] = None
 
     @classmethod
     def from_api_key(
@@ -176,11 +234,13 @@ class Tusoai:
         model_settings: Optional[Dict[str, Dict[str, Any]]] = None,
         max_tokens: Optional[int] = None,
         openai_kwargs: Optional[Dict[str, Any]] = None,
+        openrouter_kwargs: Optional[Dict[str, Any]] = None,
     ) -> "Tusoai":
         client = init(
             api_key,
             provider=provider,
             openai_kwargs=openai_kwargs,
+            openrouter_kwargs=openrouter_kwargs,
         )
         return cls(
             client=client,
@@ -200,6 +260,7 @@ class Tusoai:
         thinking: bool,
         thinking_tokens: int,
         reasoning_mode: Optional[str],
+        stage: str,
     ) -> None:
         self._prev = (
             GENERAL_CLIENT,
@@ -210,6 +271,9 @@ class Tusoai:
             GENERAL_THINKING_TOKENS,
             GENERAL_REASONING_MODE,
             GENERAL_MAX_TOKENS,
+            GENERAL_CACHE_TTL,
+            GENERAL_PROVIDER_PREFERENCES,
+            GENERAL_SESSION_ID,
         )
         configure_default_client(
             self.client,
@@ -219,7 +283,10 @@ class Tusoai:
             thinking=thinking,
             thinking_tokens=thinking_tokens,
             reasoning_mode=reasoning_mode,
-            max_tokens=self.max_tokens,
+            max_tokens=self.model_settings[stage]["max_tokens"] or self.max_tokens,
+            cache_ttl=self.model_settings[stage]["cache_ttl"],
+            provider_preferences=self.model_settings[stage]["provider_preferences"],
+            session_id=f"tusoai:{self.instance_id}:{stage}"[:256],
         )
 
     def activate_construction(self) -> None:
@@ -228,6 +295,7 @@ class Tusoai:
             thinking=self.construction_thinking,
             thinking_tokens=self.construction_thinking_tokens,
             reasoning_mode=self.construction_reasoning_mode,
+            stage="construction",
         )
 
     def activate_optimization(self) -> None:
@@ -236,6 +304,7 @@ class Tusoai:
             thinking=self.optimization_thinking,
             thinking_tokens=self.optimization_thinking_tokens,
             reasoning_mode=self.optimization_reasoning_mode,
+            stage="optimization",
         )
 
     @contextmanager
@@ -257,7 +326,8 @@ class Tusoai:
     def deactivate(self) -> None:
         if self._prev is None:
             return
-        client, provider, model, temperature, thinking, thinking_tokens, reasoning_mode, max_tokens = self._prev
+        (client, provider, model, temperature, thinking, thinking_tokens, reasoning_mode,
+         max_tokens, cache_ttl, provider_preferences, session_id) = self._prev
         configure_default_client(
             client,
             provider=provider,
@@ -267,6 +337,9 @@ class Tusoai:
             thinking_tokens=thinking_tokens,
             reasoning_mode=reasoning_mode,
             max_tokens=max_tokens,
+            cache_ttl=cache_ttl,
+            provider_preferences=provider_preferences,
+            session_id=session_id,
         )
         self._prev = None
 
@@ -302,8 +375,9 @@ def init(
     provider: Provider = "openai",
     *,
     openai_kwargs: Optional[Dict[str, Any]] = None,
+    openrouter_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Any:
-    """Create and return an OpenAI or Claude SDK client."""
+    """Create and return a provider SDK client."""
     openai_kwargs = openai_kwargs or {}
 
     if provider == "openai":
@@ -315,6 +389,19 @@ def init(
         from anthropic import Anthropic
 
         return Anthropic(api_key=api_key)
+
+    if provider == "openrouter":
+        from openai import OpenAI
+
+        kwargs = dict(openrouter_kwargs or {})
+        headers = dict(kwargs.pop("default_headers", {}) or {})
+        headers.setdefault("X-OpenRouter-Title", "TusoAI")
+        return OpenAI(
+            api_key=api_key,
+            base_url="https://openrouter.ai/api/v1",
+            default_headers=headers,
+            **kwargs,
+        )
 
     raise ValueError(f"Unknown provider: {provider}")
 
@@ -382,7 +469,7 @@ def _get_rates_usd_per_1m(
     model: str,
     *,
     input_tokens: Optional[int] = None,
-) -> Dict[str, float]:
+) -> Any:
     m = model.lower().strip()
 
     if provider == "openai":
@@ -417,17 +504,17 @@ def _get_rates_usd_per_1m(
 
     if provider == "claude":
         if m.startswith("claude-fable-5"):
-            return {"input": 5.00, "cached_input": 0.50, "output": 25.00}
+            return ModelRates(10, 50, 1, 12.5, 20)
         if m.startswith("claude-opus-5"):
-            return {"input": 5.00, "cached_input": 0.50, "output": 25.00}
+            return ModelRates(5, 25, .5, 6.25, 10)
         if m.startswith("claude-sonnet-5"):
-            return {"input": 3.00, "cached_input": 0.30, "output": 15.00}
+            return ModelRates(2, 10, .2, 2.5, 4)
         if m.startswith("claude-opus-4-6") or m.startswith("claude-opus-4-5"):
             return {"input": 5.00, "cached_input": 0.50, "output": 25.00}
         if m.startswith("claude-sonnet-4-6") or m.startswith("claude-sonnet-4-5"):
             return {"input": 3.00, "cached_input": 0.30, "output": 15.00}
         if m.startswith("claude-haiku-4-5"):
-            return {"input": 1.00, "cached_input": 0.10, "output": 5.00}
+            return ModelRates(1, 5, .1, 1.25, 2)
 
         if m.startswith("claude-3-5-sonnet"):
             return {"input": 3.00, "cached_input": 0.30, "output": 15.00}
@@ -453,8 +540,23 @@ def _estimate_cost_usd(
     output_tokens: int,
     cached_input_tokens: int = 0,
     cache_write_tokens: int = 0,
+    cache_write_5m_tokens: int = 0,
+    cache_write_1h_tokens: int = 0,
 ) -> float:
     rates = _get_rates_usd_per_1m(provider, model, input_tokens=input_tokens)
+
+    if isinstance(rates, ModelRates):
+        write_5m = int(cache_write_5m_tokens or 0)
+        write_1h = int(cache_write_1h_tokens or 0)
+        if cache_write_tokens and not (write_5m or write_1h):
+            write_5m = int(cache_write_tokens)
+        return (
+            int(input_tokens or 0) * rates.input
+            + int(cached_input_tokens or 0) * rates.cache_read
+            + write_5m * rates.cache_write_5m
+            + write_1h * rates.cache_write_1h
+            + int(output_tokens or 0) * rates.output
+        ) / 1_000_000
 
     cached_tokens = min(int(cached_input_tokens or 0), int(input_tokens or 0))
     written_tokens = min(
@@ -489,11 +591,25 @@ def run_prompt_full(
     thinking: bool = False,
     thinking_tokens: int = 0,
     reasoning_mode: Optional[str] = None,
+    cache_ttl: Optional[str] = None,
+    provider_preferences: Optional[Dict[str, Any]] = None,
+    session_id: Optional[str] = None,
+    stable_prefix: Optional[str] = None,
+    dynamic_suffix: Optional[str] = None,
 ) -> Tuple[str, float]:
     if "gpt-5" in model or thinking:
         temperature = 1.0
-    if thinking_tokens <= 0:
+    if thinking_tokens <= 0 and not model.startswith("claude-"):
         thinking = False
+
+    allowed = REASONING_EFFORTS.get(model)
+    if reasoning_mode is not None and allowed is not None and reasoning_mode not in allowed:
+        raise ValueError(f"Invalid reasoning_mode '{reasoning_mode}' for model '{model}'")
+    if provider == "claude" and model.startswith("claude-fable-5") and not thinking:
+        raise ValueError("Claude Fable 5 cannot disable thinking")
+    if (provider == "claude" and model.startswith("claude-opus-5") and not thinking
+            and reasoning_mode in {"xhigh", "max"}):
+        raise ValueError("Claude Opus 5 cannot disable thinking at xhigh or max effort")
 
     try:
         if provider == "openai":
@@ -566,29 +682,85 @@ def run_prompt_full(
             )
             return text, cost
 
-        if provider == "claude":
-            if thinking:
-                kwargs = {
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": max_tokens or 1024,
-                    "thinking": {"type": "enabled", "budget_tokens": int(thinking_tokens)},
-                }
-            else:
-                kwargs = {
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": max_tokens or 1024,
-                }
+        if provider == "openrouter":
+            kwargs = {"model": model, "messages": [{"role": "user", "content": prompt}]}
+            if max_tokens is not None:
+                kwargs["max_tokens"] = max_tokens
             if temperature is not None:
                 kwargs["temperature"] = temperature
+            extra_body: Dict[str, Any] = {
+                "session_id": (session_id or f"tusoai:{uuid.uuid4().hex}")[:256],
+                "provider": {"require_parameters": True, **(provider_preferences or {})},
+            }
+            if reasoning_mode:
+                extra_body["reasoning"] = {"effort": reasoning_mode, "exclude": True}
+            kwargs["extra_body"] = extra_body
+            response = client.chat.completions.create(**kwargs)
+            body = response.model_dump()
+            usage = body.get("usage") or {}
+            if usage.get("cost") is None:
+                raise CostAccountingError("OpenRouter response omitted usage.cost")
+            details = usage.get("prompt_tokens_details") or {}
+            completion_details = usage.get("completion_tokens_details") or {}
+            cost_details = usage.get("cost_details") or {}
+            print("OpenRouter usage:", {
+                "prompt_tokens": usage.get("prompt_tokens", 0),
+                "completion_tokens": usage.get("completion_tokens", 0),
+                "cached_tokens": details.get("cached_tokens", 0),
+                "cache_write_tokens": details.get("cache_write_tokens", 0),
+                "reasoning_tokens": completion_details.get("reasoning_tokens", 0),
+                "cost": usage["cost"],
+                "upstream_inference_cost": cost_details.get("upstream_inference_cost"),
+            })
+            text = (response.choices[0].message.content or "").strip()
+            return text, float(usage["cost"])
+
+        if provider == "claude":
+            is_claude5 = model.startswith(("claude-fable-5", "claude-opus-5", "claude-sonnet-5"))
+            content: Any = prompt
+            if stable_prefix is not None:
+                control = {"type": "ephemeral"}
+                if cache_ttl == "1h":
+                    control["ttl"] = "1h"
+                content = [
+                    {"type": "text", "text": stable_prefix, "cache_control": control},
+                    {"type": "text", "text": dynamic_suffix or ""},
+                ]
+            kwargs = {
+                "model": model,
+                "messages": [{"role": "user", "content": content}],
+                "max_tokens": max_tokens or (64000 if reasoning_mode in {"xhigh", "max"} else 16384),
+            }
+            if cache_ttl and stable_prefix is None:
+                kwargs["cache_control"] = {"type": "ephemeral", **({"ttl": "1h"} if cache_ttl == "1h" else {})}
+            if is_claude5:
+                if thinking:
+                    kwargs["thinking"] = {"type": "adaptive", "display": "omitted"}
+                elif model.startswith("claude-sonnet-5"):
+                    kwargs["thinking"] = {"type": "disabled"}
+                if reasoning_mode:
+                    kwargs["output_config"] = {"effort": reasoning_mode}
+            else:
+                if thinking and thinking_tokens > 0:
+                    kwargs["thinking"] = {"type": "enabled", "budget_tokens": int(thinking_tokens)}
+                if temperature is not None:
+                    kwargs["temperature"] = temperature
 
             msg = client.messages.create(**kwargs)
             text = _extract_claude_text(msg)
 
             usage = _safe_get(msg, "usage", None)
+            if usage is None:
+                raise CostAccountingError("Anthropic response omitted usage")
             in_tok = int(_safe_get(usage, "input_tokens", 0) or 0)
             out_tok = int(_safe_get(usage, "output_tokens", 0) or 0)
+            cache_read = int(_safe_get(usage, "cache_read_input_tokens", 0) or 0)
+            write_5m = int(_safe_get(usage, "cache_creation.ephemeral_5m_input_tokens", 0) or 0)
+            write_1h = int(_safe_get(usage, "cache_creation.ephemeral_1h_input_tokens", 0) or 0)
+            fallback_write = int(_safe_get(usage, "cache_creation_input_tokens", 0) or 0)
+            if fallback_write and not (write_5m or write_1h):
+                write_1h = fallback_write if cache_ttl == "1h" else 0
+                write_5m = fallback_write if cache_ttl != "1h" else 0
 
             cost = (
                 _estimate_cost_usd(
@@ -596,7 +768,9 @@ def run_prompt_full(
                     model=model,
                     input_tokens=in_tok,
                     output_tokens=out_tok,
-                    cached_input_tokens=0,
+                    cached_input_tokens=cache_read,
+                    cache_write_5m_tokens=write_5m,
+                    cache_write_1h_tokens=write_1h,
                 )
                 if (in_tok or out_tok)
                 else 0.0
@@ -605,6 +779,8 @@ def run_prompt_full(
 
         raise ValueError(f"Unknown provider: {provider}")
 
+    except CostAccountingError:
+        raise
     except Exception as e:  # noqa: BLE001
         print("LLM call failed:", e)
         return "", 0.0
@@ -643,6 +819,9 @@ def submit_prompt_batch(
         raise ValueError("prompts must be non-empty")
 
     custom_ids = [f"req_{i}" for i in range(len(prompts))]
+
+    if provider == "openrouter":
+        raise NotImplementedError("OpenRouter provider batches are not yet supported")
 
     if provider == "openai":
         lines = []
@@ -683,12 +862,17 @@ def submit_prompt_batch(
             params: Dict[str, Any] = {
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": max_tokens or 1024,
+                "max_tokens": max_tokens or (64000 if reasoning_mode in {"xhigh", "max"} else 16384),
             }
-            if temperature is not None:
+            is_claude5 = model.startswith(("claude-fable-5", "claude-opus-5", "claude-sonnet-5"))
+            if temperature is not None and not is_claude5:
                 params["temperature"] = temperature
-            if thinking and thinking_tokens > 0:
+            if is_claude5 and thinking:
+                params["thinking"] = {"type": "adaptive", "display": "omitted"}
+            elif not is_claude5 and thinking and thinking_tokens > 0:
                 params["thinking"] = {"type": "enabled", "budget_tokens": int(thinking_tokens)}
+            if is_claude5 and reasoning_mode:
+                params["output_config"] = {"effort": reasoning_mode}
             reqs.append({"custom_id": cid, "params": params})
 
         b = client.messages.batches.create(requests=reqs)
@@ -780,7 +964,15 @@ def poll_prompt_batch(
             usage = _safe_get(msg_obj, "usage", None)
             in_tok = int(_safe_get(usage, "input_tokens", 0) or 0)
             out_tok = int(_safe_get(usage, "output_tokens", 0) or 0)
-            cost = _estimate_cost_usd(provider=provider, model=model, input_tokens=in_tok, output_tokens=out_tok, cached_input_tokens=0) * 0.5
+            cache_read = int(_safe_get(usage, "cache_read_input_tokens", 0) or 0)
+            write_5m = int(_safe_get(usage, "cache_creation.ephemeral_5m_input_tokens", 0) or 0)
+            write_1h = int(_safe_get(usage, "cache_creation.ephemeral_1h_input_tokens", 0) or 0)
+            fallback = int(_safe_get(usage, "cache_creation_input_tokens", 0) or 0)
+            if fallback and not (write_5m or write_1h):
+                write_5m = fallback
+            cost = _estimate_cost_usd(provider=provider, model=model, input_tokens=in_tok,
+                output_tokens=out_tok, cached_input_tokens=cache_read,
+                cache_write_5m_tokens=write_5m, cache_write_1h_tokens=write_1h) * 0.5
             out[cid] = (text, float(cost))
         return True, out
 
@@ -821,6 +1013,9 @@ def run_prompt(message: str) -> Tuple[str, float]:
         thinking_tokens=GENERAL_THINKING_TOKENS,
         reasoning_mode=GENERAL_REASONING_MODE,
         max_tokens=GENERAL_MAX_TOKENS,
+        cache_ttl=GENERAL_CACHE_TTL,
+        provider_preferences=GENERAL_PROVIDER_PREFERENCES,
+        session_id=GENERAL_SESSION_ID,
     )
 
 
@@ -828,6 +1023,10 @@ __all__ = [
     "Tusoai",
     "Provider",
     "CLAUDE_MODELS",
+    "OPENAI_MODELS",
+    "OPENROUTER_MODELS",
+    "ModelRates",
+    "CostAccountingError",
     "DEFAULT_MODEL_SETTINGS",
     "configure_default_client",
     "init",

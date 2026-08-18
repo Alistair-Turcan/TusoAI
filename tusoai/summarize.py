@@ -99,12 +99,18 @@ def ask_pdf(
         thinking = tusoai.pdf_thinking
         thinking_tokens = tusoai.pdf_thinking_tokens
         reasoning_mode = tusoai.pdf_reasoning_mode
-        prompt_max_tokens = max_tokens if max_tokens is not None else tusoai.max_tokens
+        prompt_max_tokens = max_tokens if max_tokens is not None else tusoai.pdf_max_tokens
+        cache_ttl = tusoai.pdf_cache_ttl
+        provider_preferences = tusoai.pdf_provider_preferences
+        session_id = tusoai.pdf_session_id
     else:
         thinking = GENERAL_THINKING
         thinking_tokens = GENERAL_THINKING_TOKENS
         reasoning_mode = GENERAL_REASONING_MODE
         prompt_max_tokens = max_tokens if max_tokens is not None else GENERAL_MAX_TOKENS
+        cache_ttl = None
+        provider_preferences = None
+        session_id = None
 
     return run_prompt_full(
         prompt=prompt,
@@ -116,6 +122,9 @@ def ask_pdf(
         thinking=thinking,
         thinking_tokens=thinking_tokens,
         reasoning_mode=reasoning_mode,
+        cache_ttl=cache_ttl,
+        provider_preferences=provider_preferences,
+        session_id=session_id,
     )
 
 # --------------------------------------------------------------------------------------
